@@ -3,8 +3,9 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { prepareMedia } from "./media-preparation.mjs";
+import { ANIMATION_MAX } from "../src/features/relay/video-preparation.ts";
 
 // Match block/buzz: real conversion tests return early when optional host tools
 // are absent. Installed tools must still succeed; conversion failures are not skipped.
@@ -203,3 +204,51 @@ test("animated avatar preparation keeps a WebM's alpha in a looping APNG", async
     await rm(directory, { recursive: true, force: true });
   }
 }, 60_000);
+
+test("a long animation too big at 256 px is encoded smaller until it fits", async () => {
+  if (mediaToolVersion("ffmpeg") === null) return;
+  const directory = await mkdtemp(join(tmpdir(), "buzz-animation-"));
+  try {
+    const input = join(directory, "avatar.webm");
+    // Ten seconds of detail: ~10 MB as a 256 px APNG, over the cap.
+    execFileSync("ffmpeg", [
+      "-y",
+      "-nostdin",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=gray:s=400x400:r=24:d=10,noise=alls=60:allf=t+u,boxblur=2,format=yuva420p",
+      "-c:v",
+      "libvpx-vp9",
+      "-auto-alt-ref",
+      "0",
+      "-pix_fmt",
+      "yuva420p",
+      "-b:v",
+      "0",
+      "-crf",
+      "30",
+      input,
+    ]);
+    const req = Readable.from([await readFile(input)]);
+    req.headers = {
+      "x-attachment-name": "avatar.webm",
+      "x-buzz-preparation": "animation",
+    };
+    const deliver = vi.fn(async (path, type, size) => {
+      expect(type).toBe("image/png");
+      expect(size).toBeLessThanOrEqual(ANIMATION_MAX);
+      const bytes = await readFile(path);
+      expect(bytes.length).toBe(size);
+      expect(bytes.readUInt32BE(16)).toBeLessThan(256); // IHDR width.
+      const actl = bytes.indexOf("acTL");
+      expect(bytes.readUInt32BE(actl + 4)).toBeGreaterThan(1); // Still animated.
+    });
+    await prepareMedia(req, new AbortController().signal, deliver);
+    expect(deliver).toHaveBeenCalledOnce();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 120_000);

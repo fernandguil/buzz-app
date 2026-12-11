@@ -23,9 +23,17 @@ const _: () = assert!(MAX_ANIMATION as usize <= super::media_cache::ANIMATION_EN
 // recordings exceed it) at even dimensions, never upscale, then pad the odd
 // edges of unscaled input for yuv420p.
 const VIDEO_FILTER: &str = "scale=w='if(lt(min(3840/max(iw,ih),2160/min(iw,ih)),1),round(iw*min(3840/max(iw,ih),2160/min(iw,ih))/2)*2,iw)':h='if(lt(min(3840/max(iw,ih),2160/min(iw,ih)),1),round(ih*min(3840/max(iw,ih),2160/min(iw,ih))/2)*2,ih)',pad=ceil(iw/2)*2:ceil(ih/2)*2";
-// An animated avatar's VP9-alpha WebM becomes an APNG that keeps transparency:
-// 12 fps, within 256x256, never upscaled. Matches video-preparation.ts.
-const ANIMATION_FILTER: &str = "fps=12,scale=w='min(256,iw)':h='min(256,ih)':force_original_aspect_ratio=decrease:flags=lanczos,format=rgba";
+// An animated avatar's VP9-alpha WebM becomes an APNG that keeps transparency.
+// Tried in order: a clip is encoded at the first filter whose APNG fits
+// MAX_ANIMATION, so only a clip too big at 256 px (a 10 s clip is ~8 MB) is
+// shrunk, and only as far as it must be. Never upscaled. Matches
+// ANIMATION_FILTERS in video-preparation.ts, which a test keeps in step.
+const ANIMATION_FILTERS: [&str; 4] = [
+    "fps=12,scale=w='min(256,iw)':h='min(256,ih)':force_original_aspect_ratio=decrease:flags=lanczos,format=rgba",
+    "fps=10,scale=w='min(200,iw)':h='min(200,ih)':force_original_aspect_ratio=decrease:flags=lanczos,format=rgba",
+    "fps=10,scale=w='min(160,iw)':h='min(160,ih)':force_original_aspect_ratio=decrease:flags=lanczos,format=rgba",
+    "fps=8,scale=w='min(128,iw)':h='min(128,ih)':force_original_aspect_ratio=decrease:flags=lanczos,format=rgba",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PreparationError {
@@ -418,112 +426,6 @@ async fn prepare_file_with_program(
     if image {
         require_heic_grid_support(&mut ffmpeg_command(program), cancelled).await?;
     }
-    let mut cmd = ffmpeg_command(program);
-    cmd.args(["-y", "-nostdin", "-loglevel", "error"]);
-    if voice {
-        cmd.args(["-f", "lavfi", "-i", "color=c=black:s=16x16:r=1"]);
-    }
-    cmd.args(["-protocol_whitelist", "file,pipe", "-f", demuxer]);
-    if demuxer == "mov" {
-        cmd.args(["-enable_drefs", "0", "-use_absolute_path", "0"]);
-    }
-    if animation {
-        // Only libvpx reads the alpha in Matroska BlockAdditional; the built-in
-        // vp9 decoder silently drops it.
-        cmd.args(["-c:v", "libvpx-vp9"]);
-    }
-    cmd.arg("-i").arg(source);
-    if image {
-        // Automatic selection assembles HEIC tile grids. Mapping 0:v:0
-        // selects the first tile and silently crops the image.
-        cmd.args([
-            "-map_metadata",
-            "-1",
-            "-frames:v",
-            "1",
-            "-fflags",
-            "+bitexact",
-            "-flags:v",
-            "+bitexact",
-            "-q:v",
-            "2",
-        ]);
-    } else if animation {
-        cmd.args([
-            "-map",
-            "0:v:0",
-            "-an",
-            "-sn",
-            "-dn",
-            "-map_metadata",
-            "-1",
-            "-map_chapters",
-            "-1",
-            "-fflags",
-            "+bitexact",
-            "-flags:v",
-            "+bitexact",
-            "-t",
-            "10",
-            "-vf",
-            ANIMATION_FILTER,
-            "-c:v",
-            "apng",
-            "-plays",
-            "0",
-            "-pred",
-            "mixed",
-            "-f",
-            "apng",
-        ]);
-    } else {
-        cmd.args([
-            "-map",
-            "0:v:0",
-            "-map",
-            if voice { "1:a:0" } else { "0:a:0?" },
-        ]);
-        if voice {
-            cmd.arg("-shortest");
-        }
-        cmd.args([
-            "-map_metadata",
-            "-1",
-            "-map_chapters",
-            "-1",
-            "-sn",
-            "-dn",
-            "-fflags",
-            "+bitexact",
-            "-flags:v",
-            "+bitexact",
-            "-flags:a",
-            "+bitexact",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-crf",
-            "23",
-            "-pix_fmt",
-            "yuv420p",
-            "-vf",
-            VIDEO_FILTER,
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
-            "-metadata",
-            "encoder=",
-        ]);
-    }
-    cmd.arg(&output)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let child = spawn_conversion(&mut cmd)?;
     let limit = if image {
         MAX_IMAGE
     } else if animation {
@@ -538,15 +440,134 @@ async fn prepare_file_with_program(
     } else {
         600
     };
-    wait_for_conversion(
-        child,
-        &output,
-        image,
-        cancelled,
-        Duration::from_secs(timeout),
-        limit,
-    )
-    .await?;
+    let filters: &[&str] = if animation { &ANIMATION_FILTERS } else { &[""] };
+    for (attempt, filter) in filters.iter().enumerate() {
+        let mut cmd = ffmpeg_command(program);
+        cmd.args(["-y", "-nostdin", "-loglevel", "error"]);
+        if voice {
+            cmd.args(["-f", "lavfi", "-i", "color=c=black:s=16x16:r=1"]);
+        }
+        cmd.args(["-protocol_whitelist", "file,pipe", "-f", demuxer]);
+        if demuxer == "mov" {
+            cmd.args(["-enable_drefs", "0", "-use_absolute_path", "0"]);
+        }
+        if animation {
+            // Only libvpx reads the alpha in Matroska BlockAdditional; the built-in
+            // vp9 decoder silently drops it.
+            cmd.args(["-c:v", "libvpx-vp9"]);
+        }
+        cmd.arg("-i").arg(source);
+        if image {
+            // Automatic selection assembles HEIC tile grids. Mapping 0:v:0
+            // selects the first tile and silently crops the image.
+            cmd.args([
+                "-map_metadata",
+                "-1",
+                "-frames:v",
+                "1",
+                "-fflags",
+                "+bitexact",
+                "-flags:v",
+                "+bitexact",
+                "-q:v",
+                "2",
+            ]);
+        } else if animation {
+            cmd.args([
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-fflags",
+                "+bitexact",
+                "-flags:v",
+                "+bitexact",
+                "-t",
+                "10",
+                "-vf",
+                filter,
+                "-c:v",
+                "apng",
+                "-plays",
+                "0",
+                "-pred",
+                "mixed",
+                "-f",
+                "apng",
+            ]);
+        } else {
+            cmd.args([
+                "-map",
+                "0:v:0",
+                "-map",
+                if voice { "1:a:0" } else { "0:a:0?" },
+            ]);
+            if voice {
+                cmd.arg("-shortest");
+            }
+            cmd.args([
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-sn",
+                "-dn",
+                "-fflags",
+                "+bitexact",
+                "-flags:v",
+                "+bitexact",
+                "-flags:a",
+                "+bitexact",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-vf",
+                VIDEO_FILTER,
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                "-metadata",
+                "encoder=",
+            ]);
+        }
+        cmd.arg(&output)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = spawn_conversion(&mut cmd)?;
+        let result = wait_for_conversion(
+            child,
+            &output,
+            image,
+            cancelled,
+            Duration::from_secs(timeout),
+            limit,
+        )
+        .await;
+        // Too big at this size (ffmpeg may also finish between size checks): drop it
+        // and encode smaller, unless this was the smallest.
+        let too_big = matches!(result, Err(PreparationError::Size))
+            || (result.is_ok() && output_size(&output, limit).is_err());
+        if too_big && attempt + 1 < filters.len() {
+            tokio::fs::remove_file(&output).await.ok();
+            continue;
+        }
+        result?;
+        break;
+    }
     let output = if image {
         fit_jpeg(program, output, directory, cancelled, limit).await?
     } else {
@@ -934,6 +955,99 @@ mod tests {
         }
         let (_, actl) = chunks.iter().find(|(kind, _)| kind == b"acTL").unwrap();
         assert_eq!(&actl[4..8], &[0; 4], "plays forever");
+    }
+
+    #[tokio::test]
+    async fn encodes_a_long_alpha_webm_smaller_until_it_fits() {
+        let _guard = CONVERSIONS.lock().await;
+        if media_tool_version("ffmpeg").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("avatar.webm");
+        // Ten seconds of detail: ~10 MB as a 256 px APNG, over the 3.5 MiB cap.
+        let generated = std::process::Command::new(crate::host_command::resolve_program(
+            "ffmpeg",
+            &crate::host_command::effective_path(),
+        ))
+        .args([
+            "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=400x400:r=24:d=10,noise=alls=60:allf=t+u,boxblur=2,format=yuva420p",
+            "-c:v",
+            "libvpx-vp9",
+            "-auto-alt-ref",
+            "0",
+            "-pix_fmt",
+            "yuva420p",
+            "-b:v",
+            "0",
+            "-crf",
+            "30",
+        ])
+        .arg(&input)
+        .status();
+        assert!(generated
+            .expect("conversion tests require ffmpeg on PATH")
+            .success());
+        let bytes = std::fs::read(input).unwrap();
+        let (_sender, mut cancelled) = oneshot::channel();
+        let (prepared, mime) = prepare(bytes, "animation:matroska", &mut cancelled)
+            .await
+            .unwrap();
+        assert_eq!(mime, "image/png");
+        assert!(prepared.len() as u64 <= MAX_ANIMATION);
+        let width = u32::from_be_bytes(prepared[16..20].try_into().unwrap());
+        assert!(width < 256, "encoded smaller than 256 px, got {width}");
+        let chunks = png_chunks(&prepared);
+        let (_, actl) = chunks.iter().find(|(kind, _)| kind == b"acTL").unwrap();
+        assert!(u32::from_be_bytes(actl[..4].try_into().unwrap()) > 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn animation_too_big_at_every_size_is_refused_after_each_smaller_encode() {
+        let _guard = CONVERSIONS.lock().await;
+        // The stand-in either finishes over the cap, or keeps running until the
+        // size monitor kills it, as a long clip that is still growing would.
+        for hang in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let log = directory.path().join("filters");
+            let program = directory.path().join("ffmpeg");
+            // Logs each run's -vf filter, then writes an output over the cap.
+            crate::test_executable::write_executable(
+                &program,
+                format!(
+                    "#!/bin/sh\nwhile [ $# -gt 1 ]; do [ \"$1\" = -vf ] && echo \"$2\" >> '{}'; shift; done\nhead -c {} /dev/zero > \"$1\"\n{}",
+                    log.display(),
+                    MAX_ANIMATION + 1,
+                    if hang { "exec sleep 30\n" } else { "" }
+                ),
+            );
+            let (_sender, mut cancelled) = oneshot::channel();
+            assert_eq!(
+                prepare_with_program(
+                    b"\x1a\x45\xdf\xa3webm".to_vec(),
+                    "animation:matroska",
+                    &mut cancelled,
+                    &program
+                )
+                .await,
+                Err(PreparationError::Size),
+                "hang: {hang}"
+            );
+            let tried = std::fs::read_to_string(log).unwrap();
+            assert_eq!(
+                tried.lines().collect::<Vec<_>>(),
+                ANIMATION_FILTERS,
+                "hang: {hang}"
+            );
+        }
     }
 
     #[tokio::test]

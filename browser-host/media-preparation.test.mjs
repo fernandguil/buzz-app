@@ -14,7 +14,11 @@ vi.mock("node:child_process", () => ({
   execFile: (...args) => processFixture.launch(...args),
 }));
 import { prepareMedia } from "./media-preparation.mjs";
-import { VIDEO_PREPARATION_MS } from "../src/features/relay/video-preparation";
+import {
+  ANIMATION_FILTERS,
+  ANIMATION_MAX,
+  VIDEO_PREPARATION_MS,
+} from "../src/features/relay/video-preparation";
 
 const deferred = () => Promise.withResolvers();
 function request(name = "clip.mov") {
@@ -333,4 +337,109 @@ test("animated avatar preparation refuses input that is not a WebM", async () =>
   ).rejects.toMatchObject({ code: "video" });
   expect(processFixture.launch).not.toHaveBeenCalled();
   expect(deliver).not.toHaveBeenCalled();
+});
+
+function animationRequest() {
+  const req = Readable.from([Buffer.from("\x1a\x45\xdf\xa3webm", "latin1")]);
+  req.headers = {
+    "x-attachment-name": "avatar.webm",
+    "x-buzz-preparation": "animation",
+  };
+  return req;
+}
+
+// Launches a fake ffmpeg that writes `sizes[n]` bytes for its nth run, noting
+// in `existed` whether a previous run's output was still there when it started.
+function launchAnimations(sizes, filters = [], existed = []) {
+  processFixture.launch = (_command, args, _options, callback) => {
+    const size = sizes[Math.min(filters.length, sizes.length - 1)];
+    filters.push(args[args.indexOf("-vf") + 1]);
+    const child = new EventEmitter();
+    void (async () => {
+      existed.push(
+        await stat(args.at(-1)).then(
+          () => true,
+          () => false,
+        ),
+      );
+      const file = await open(args.at(-1), "w");
+      await file.truncate(size);
+      await file.close();
+      callback(null);
+      child.emit("close", 0);
+    })();
+    return child;
+  };
+  return filters;
+}
+
+test("an animation too big at 256 px is encoded again smaller, only as far as it must be", async () => {
+  const existed = [];
+  const filters = launchAnimations(
+    [ANIMATION_MAX + 1, ANIMATION_MAX + 1, 1024],
+    [],
+    existed,
+  );
+  const deliver = vi.fn();
+  await prepareMedia(animationRequest(), new AbortController().signal, deliver);
+  expect(filters).toEqual(ANIMATION_FILTERS.slice(0, 3));
+  // Each retry starts without the previous, oversized output.
+  expect(existed).toEqual([false, false, false]);
+  expect(deliver).toHaveBeenCalledOnce();
+  expect(deliver).toHaveBeenCalledWith(
+    expect.stringMatching(/prepared\.png$/),
+    "image/png",
+    1024,
+    expect.anything(),
+  );
+});
+
+test("an animation that fits at 256 px is encoded once", async () => {
+  const filters = launchAnimations([ANIMATION_MAX]);
+  await prepareMedia(animationRequest(), new AbortController().signal, vi.fn());
+  expect(filters).toEqual([ANIMATION_FILTERS[0]]);
+});
+
+test("an animation too big at every size is refused as too large", async () => {
+  const filters = launchAnimations([ANIMATION_MAX + 1]);
+  const deliver = vi.fn();
+  await expect(
+    prepareMedia(animationRequest(), new AbortController().signal, deliver),
+  ).rejects.toMatchObject({ code: "size", status: 413 });
+  expect(filters).toEqual(ANIMATION_FILTERS);
+  expect(deliver).not.toHaveBeenCalled();
+});
+
+test("an encode stopped for growing past the limit is retried smaller", async () => {
+  const filters = [];
+  processFixture.launch = (_command, args, options, callback) => {
+    filters.push(args[args.indexOf("-vf") + 1]);
+    const first = filters.length === 1;
+    const child = new EventEmitter();
+    void (async () => {
+      const file = await open(args.at(-1), "w");
+      await file.truncate(first ? ANIMATION_MAX + 1 : 1024);
+      await file.close();
+      if (!first) {
+        callback(null);
+        child.emit("close", 0);
+        return;
+      }
+      // A first encode that keeps running until the size monitor aborts it.
+      options.signal.addEventListener("abort", () => {
+        callback(Object.assign(new Error("aborted"), { code: "ABORT_ERR" }));
+        child.emit("close", null);
+      });
+    })();
+    return child;
+  };
+  const deliver = vi.fn();
+  await prepareMedia(animationRequest(), new AbortController().signal, deliver);
+  expect(filters).toEqual(ANIMATION_FILTERS.slice(0, 2));
+  expect(deliver).toHaveBeenCalledWith(
+    expect.stringMatching(/prepared\.png$/),
+    "image/png",
+    1024,
+    expect.anything(),
+  );
 });

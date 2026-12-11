@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { expect, it } from "vitest";
 import {
+  ANIMATION_FILTERS,
   audioDemuxer,
   isHeic,
   isVoiceNote,
@@ -52,4 +55,29 @@ it("keeps HEIC and the named voice-note exception separate from ordinary audio",
   expect(audioDemuxer(bytes("RIFF\0\0\0\0WAVE"))).toBe("wav");
   expect(audioDemuxer(bmff("M4A "))).toBe("mov");
   expect(audioDemuxer(bmff("isom"))).toBeUndefined();
+});
+
+it("keeps the animation filters in step with the desktop host's copy", () => {
+  const rust = readFileSync(
+    resolve(process.cwd(), "src-tauri/src/relay/media_preparation.rs"),
+    "utf8",
+  );
+  const list = /const ANIMATION_FILTERS: \[&str; \d+\] = \[([^\]]*)\];/.exec(
+    rust,
+  )?.[1];
+  expect([...(list ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1])).toEqual(
+    ANIMATION_FILTERS,
+  );
+});
+
+it("falls back to strictly cheaper animation encodes, never upscaling", () => {
+  const cost = ANIMATION_FILTERS.map((filter) => {
+    const fps = Number(/fps=(\d+)/.exec(filter)?.[1]);
+    const size = Number(/min\((\d+),iw\)/.exec(filter)?.[1]);
+    expect(filter).toContain(`min(${size},ih)`);
+    return fps * size * size;
+  });
+  expect(cost[0]).toBe(12 * 256 * 256); // What fits is encoded as before.
+  expect(cost).toEqual([...cost].sort((a, b) => b - a));
+  expect(new Set(cost).size).toBe(cost.length);
 });

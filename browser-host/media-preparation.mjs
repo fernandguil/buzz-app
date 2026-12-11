@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { open, stat } from "node:fs/promises";
+import { open, rm, stat } from "node:fs/promises";
 import { receiveAttachment } from "./attachment-file.mjs";
 import {
   fitPixels,
@@ -13,7 +13,7 @@ import {
   isVoiceNote,
   audioDemuxer,
   VIDEO_PREPARATION_MS,
-  ANIMATION_FILTER,
+  ANIMATION_FILTERS,
   ANIMATION_MAX,
   ANIMATION_PREPARATION_MS,
 } from "../src/features/relay/video-preparation.ts";
@@ -130,179 +130,199 @@ export async function prepareMedia(req, callerSignal, deliver) {
       demuxer === "mov"
         ? ["-enable_drefs", "0", "-use_absolute_path", "0"]
         : [];
-    let outputLimitExceeded = false;
-    const conversion = new AbortController();
-    const bounded = AbortSignal.any([signal, conversion.signal]);
-    // Do not use ffmpeg -fs: it can exit successfully with a truncated clip.
-    const monitor = setInterval(() => {
-      void stat(output)
-        .then((value) => {
-          if (value.size > limit) {
-            outputLimitExceeded = true;
-            conversion.abort();
-          }
-        })
-        .catch(() => {}); // Output need not exist yet; process completion is authoritative.
-    }, 250);
-    try {
-      if (heic) {
-        const version = await run(["-version"], bounded, 5_000);
-        const major = /^ffmpeg version n?(\d+)\./.exec(version ?? "")?.[1];
-        if (!major || Number(major) < 8) throw new UploadError("ffmpeg", 503);
-      }
-      await run(
-        [
-          "-y",
-          "-nostdin",
-          "-loglevel",
-          "error",
-          ...(voice ? ["-f", "lavfi", "-i", "color=c=black:s=16x16:r=1"] : []),
-          "-protocol_whitelist",
-          "file,pipe",
-          "-f",
-          demuxer,
-          ...input,
-          // Only libvpx reads the WebM's alpha; the built-in vp9 decoder drops it.
-          ...(animation ? ["-c:v", "libvpx-vp9"] : []),
-          "-i",
-          source,
-          ...(heic
-            ? [
-                // Automatic selection assembles HEIC grids, not the first tile.
-                "-map_metadata",
-                "-1",
-                "-frames:v",
-                "1",
-                "-fflags",
-                "+bitexact",
-                "-flags:v",
-                "+bitexact",
-                "-q:v",
-                "2",
-              ]
-            : animation
-              ? [
-                  "-map",
-                  "0:v:0",
-                  "-an",
-                  "-sn",
-                  "-dn",
-                  "-map_metadata",
-                  "-1",
-                  "-map_chapters",
-                  "-1",
-                  "-fflags",
-                  "+bitexact",
-                  "-flags:v",
-                  "+bitexact",
-                  "-t",
-                  "10",
-                  "-vf",
-                  ANIMATION_FILTER,
-                  "-c:v",
-                  "apng",
-                  "-plays",
-                  "0",
-                  "-pred",
-                  "mixed",
-                  "-f",
-                  "apng",
-                ]
-              : [
-                  "-map",
-                  "0:v:0",
-                  "-map",
-                  voice ? "1:a:0" : "0:a:0?",
-                  ...(voice ? ["-shortest"] : []),
-                  "-map_metadata",
-                  "-1",
-                  "-map_chapters",
-                  "-1",
-                  "-sn",
-                  "-dn",
-                  "-fflags",
-                  "+bitexact",
-                  "-flags:v",
-                  "+bitexact",
-                  "-flags:a",
-                  "+bitexact",
-                  "-c:v",
-                  "libx264",
-                  "-preset",
-                  "fast",
-                  "-crf",
-                  "23",
-                  "-pix_fmt",
-                  "yuv420p",
-                  "-vf",
-                  VIDEO_FILTER,
-                  "-c:a",
-                  "aac",
-                  "-b:a",
-                  "128k",
-                  "-movflags",
-                  "+faststart",
-                  "-metadata",
-                  "encoder=",
-                ]),
-          output,
-        ],
-        bounded,
-        heic
-          ? 60_000
-          : animation
-            ? ANIMATION_PREPARATION_MS
-            : VIDEO_PREPARATION_MS,
-      );
-      // ffmpeg's automatic HEIC grid assembly can't take a -vf filter, so an
-      // image over the relay's pixel limit is scaled in a second pass.
-      const fit = heic && (await jpegFit(output));
-      if (fit) {
-        const source = output;
-        output = join(spool.directory, "scaled.jpg"); // The monitor follows it.
+    // Only an animation has smaller encodes to fall back to; anything else
+    // converts once.
+    const filters = animation ? ANIMATION_FILTERS : [undefined];
+    for (const [attempt, filter] of filters.entries()) {
+      const last = attempt === filters.length - 1;
+      let outputLimitExceeded = false;
+      const conversion = new AbortController();
+      const bounded = AbortSignal.any([signal, conversion.signal]);
+      // Do not use ffmpeg -fs: it can exit successfully with a truncated clip.
+      const monitor = setInterval(() => {
+        void stat(output)
+          .then((value) => {
+            if (value.size > limit) {
+              outputLimitExceeded = true;
+              conversion.abort();
+            }
+          })
+          .catch(() => {}); // Output need not exist yet; process completion is authoritative.
+      }, 250);
+      try {
+        if (heic) {
+          const version = await run(["-version"], bounded, 5_000);
+          const major = /^ffmpeg version n?(\d+)\./.exec(version ?? "")?.[1];
+          if (!major || Number(major) < 8) throw new UploadError("ffmpeg", 503);
+        }
         await run(
           [
             "-y",
             "-nostdin",
             "-loglevel",
             "error",
+            ...(voice
+              ? ["-f", "lavfi", "-i", "color=c=black:s=16x16:r=1"]
+              : []),
             "-protocol_whitelist",
             "file,pipe",
             "-f",
-            "jpeg_pipe",
+            demuxer,
+            ...input,
+            // Only libvpx reads the WebM's alpha; the built-in vp9 decoder drops it.
+            ...(animation ? ["-c:v", "libvpx-vp9"] : []),
             "-i",
             source,
-            "-map_metadata",
-            "-1",
-            "-frames:v",
-            "1",
-            "-vf",
-            `scale=${fit.width}:${fit.height}:flags=lanczos`,
-            "-fflags",
-            "+bitexact",
-            "-flags:v",
-            "+bitexact",
-            "-q:v",
-            "2",
+            ...(heic
+              ? [
+                  // Automatic selection assembles HEIC grids, not the first tile.
+                  "-map_metadata",
+                  "-1",
+                  "-frames:v",
+                  "1",
+                  "-fflags",
+                  "+bitexact",
+                  "-flags:v",
+                  "+bitexact",
+                  "-q:v",
+                  "2",
+                ]
+              : animation
+                ? [
+                    "-map",
+                    "0:v:0",
+                    "-an",
+                    "-sn",
+                    "-dn",
+                    "-map_metadata",
+                    "-1",
+                    "-map_chapters",
+                    "-1",
+                    "-fflags",
+                    "+bitexact",
+                    "-flags:v",
+                    "+bitexact",
+                    "-t",
+                    "10",
+                    "-vf",
+                    filter,
+                    "-c:v",
+                    "apng",
+                    "-plays",
+                    "0",
+                    "-pred",
+                    "mixed",
+                    "-f",
+                    "apng",
+                  ]
+                : [
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    voice ? "1:a:0" : "0:a:0?",
+                    ...(voice ? ["-shortest"] : []),
+                    "-map_metadata",
+                    "-1",
+                    "-map_chapters",
+                    "-1",
+                    "-sn",
+                    "-dn",
+                    "-fflags",
+                    "+bitexact",
+                    "-flags:v",
+                    "+bitexact",
+                    "-flags:a",
+                    "+bitexact",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "fast",
+                    "-crf",
+                    "23",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-vf",
+                    VIDEO_FILTER,
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-movflags",
+                    "+faststart",
+                    "-metadata",
+                    "encoder=",
+                  ]),
             output,
           ],
           bounded,
-          60_000,
+          heic
+            ? 60_000
+            : animation
+              ? ANIMATION_PREPARATION_MS
+              : VIDEO_PREPARATION_MS,
         );
+        // ffmpeg's automatic HEIC grid assembly can't take a -vf filter, so an
+        // image over the relay's pixel limit is scaled in a second pass.
+        const fit = heic && (await jpegFit(output));
+        if (fit) {
+          const source = output;
+          output = join(spool.directory, "scaled.jpg"); // The monitor follows it.
+          await run(
+            [
+              "-y",
+              "-nostdin",
+              "-loglevel",
+              "error",
+              "-protocol_whitelist",
+              "file,pipe",
+              "-f",
+              "jpeg_pipe",
+              "-i",
+              source,
+              "-map_metadata",
+              "-1",
+              "-frames:v",
+              "1",
+              "-vf",
+              `scale=${fit.width}:${fit.height}:flags=lanczos`,
+              "-fflags",
+              "+bitexact",
+              "-flags:v",
+              "+bitexact",
+              "-q:v",
+              "2",
+              output,
+            ],
+            bounded,
+            60_000,
+          );
+        }
+      } catch (error) {
+        signal.throwIfAborted();
+        // An animation too big at this size is retried smaller, below.
+        if (!(animation && outputLimitExceeded && !last)) {
+          if (outputLimitExceeded) throw new UploadError("size", 413);
+          if (error instanceof UploadError) throw error;
+          throw new UploadError(
+            error.code === "ENOENT" ? "ffmpeg" : heic ? "image" : "video",
+            error.code === "ENOENT" ? 503 : 400,
+          );
+        }
+      } finally {
+        clearInterval(monitor);
       }
-    } catch (error) {
       signal.throwIfAborted();
+      if (
+        animation &&
+        !last &&
+        (outputLimitExceeded || (await stat(output)).size > limit)
+      ) {
+        await rm(output, { force: true });
+        continue;
+      }
       if (outputLimitExceeded) throw new UploadError("size", 413);
-      if (error instanceof UploadError) throw error;
-      throw new UploadError(
-        error.code === "ENOENT" ? "ffmpeg" : heic ? "image" : "video",
-        error.code === "ENOENT" ? 503 : 400,
-      );
-    } finally {
-      clearInterval(monitor);
+      break;
     }
-    signal.throwIfAborted();
-    if (outputLimitExceeded) throw new UploadError("size", 413);
     const prepared = await stat(output);
     if (!prepared.size || prepared.size > limit)
       throw new UploadError("size", 413);

@@ -2,10 +2,19 @@ import { MIB } from "./attachment-limits.ts";
 
 export const VIDEO_PREPARATION_MS = 600_000;
 // An animated avatar's VP9-alpha WebM becomes an APNG that keeps transparency.
-// The browser host reads this filter; media_preparation.rs keeps its own copy,
-// so change both together.
-export const ANIMATION_FILTER =
-  "fps=12,scale=w='min(256,iw)':h='min(256,ih)':force_original_aspect_ratio=decrease:flags=lanczos,format=rgba";
+// The browser host reads these filters; media_preparation.rs keeps its own
+// copy, so change both together (video-preparation.test.ts checks they match).
+const animationFilter = (fps: number, size: number) =>
+  `fps=${fps},scale=w='min(${size},iw)':h='min(${size},ih)':force_original_aspect_ratio=decrease:flags=lanczos,format=rgba`;
+// Tried in order: a clip is encoded at the first one whose APNG fits
+// ANIMATION_MAX, so only a clip too big at 256 px (a 10 s clip is ~8 MB) is
+// shrunk, and only as far as it must be.
+export const ANIMATION_FILTERS = [
+  animationFilter(12, 256),
+  animationFilter(10, 200),
+  animationFilter(10, 160),
+  animationFilter(8, 128),
+];
 // Small enough for an agent join to copy.
 export const ANIMATION_MAX = 3.5 * MIB;
 export const ANIMATION_PREPARATION_MS = 120_000;
